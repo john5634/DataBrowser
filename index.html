@@ -1,0 +1,807 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Offline Parquet Inspector (DuckDB-Wasm, Arrow-native)</title>
+
+  <style>
+    :root { color-scheme: dark light; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; padding: 16px; }
+    h1 { margin: 0 0 12px; font-size: 20px; }
+
+    /* Thin top loading bar (no big blob) */
+    #topLoadWrap {
+      position: fixed; left: 0; top: 0; right: 0;
+      height: 3px; z-index: 99999;
+      background: rgba(127,127,127,.18);
+      opacity: 0; pointer-events: none;
+      transition: opacity .15s ease;
+    }
+    #topLoadWrap.active { opacity: 1; }
+    #topLoadBar {
+      height: 100%;
+      width: 100%;
+      background: linear-gradient(90deg,
+        rgba(0,128,255,.08) 0%,
+        rgba(0,128,255,.45) 50%,
+        rgba(0,128,255,.08) 100%);
+      background-size: 200% 100%;
+      animation: shimmer 1.0s linear infinite;
+    }
+    @keyframes shimmer {
+      0% { background-position: 0% 0%; }
+      100% { background-position: 200% 0%; }
+    }
+
+    .grid { display: grid; gap: 12px; grid-template-columns: 420px 1fr; align-items: start; }
+    .card { border: 1px solid rgba(127,127,127,.35); border-radius: 12px; padding: 12px; background: rgba(127,127,127,.06); }
+    label { display:block; font-size: 12px; opacity: .85; margin: 10px 0 4px; }
+    input, select, button, textarea {
+      width: 100%; box-sizing: border-box; padding: 8px; border-radius: 10px;
+      border: 1px solid rgba(127,127,127,.35); background: transparent;
+    }
+    button { cursor: pointer; font-weight: 650; }
+    button.primary { background: rgba(0,128,255,.18); border-color: rgba(0,128,255,.4); }
+    .hint { font-size: 12px; opacity: .75; line-height: 1.35; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .row { display:grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .row3 { display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+    .actions { display:flex; gap: 8px; margin-top: 10px; }
+    .actions > button { width: auto; }
+    .pill { display:inline-block; padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(127,127,127,.35); font-size: 12px; opacity: .9; }
+    .log { white-space: pre-wrap; max-height: 190px; overflow: auto; background: rgba(0,0,0,.25); border-radius: 10px; padding: 10px; border: 1px solid rgba(127,127,127,.25); }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    th, td { border-bottom: 1px solid rgba(127,127,127,.25); padding: 6px 8px; vertical-align: top; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    th { position: sticky; top: 0; background: rgba(30,30,30,.9); backdrop-filter: blur(6px); text-align: left; user-select: none; cursor: pointer; }
+    .tblwrap { max-height: 62vh; overflow: auto; border-radius: 10px; border: 1px solid rgba(127,127,127,.25); margin-top: 8px; }
+    .split { display:grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+    .small { font-size: 11px; opacity: .75; }
+    .statusline { margin-top: 6px; font-size: 12px; opacity: .85; }
+    .muted { opacity: .7; }
+
+    /* (optional) zebra */
+    .zebra tbody tr:nth-child(odd) td { background: rgba(127,127,127,.06); }
+  </style>
+
+  <!-- Offline bare-import resolution -->
+  <script type="importmap">
+  {
+    "imports": {
+      "apache-arrow": "./vendor/apache-arrow/Arrow.dom.mjs",
+      "tslib": "./vendor/tslib/tslib.es6.mjs",
+      "flatbuffers": "./vendor/flatbuffers/mjs/flatbuffers.js"
+    }
+  }
+  </script>
+</head>
+
+<body>
+  <div id="topLoadWrap"><div id="topLoadBar"></div></div>
+
+  <h1>🦆 Offline Parquet Inspector</h1>
+
+  <div class="grid">
+    <!-- LEFT: controls -->
+    <div class="card">
+      <div class="pill" id="statusPill">Status: booting…</div>
+      <div class="statusline mono" id="progressLine"></div>
+
+      <label>Parquet file (local)</label>
+      <input id="fileInput" type="file" accept=".parquet,.pq" />
+
+      <div class="actions">
+        <button class="primary" id="btnInit">Init DuckDB</button>
+        <button class="primary" id="btnLoad" disabled>Register + Inspect</button>
+      </div>
+
+      <div class="hint" style="margin-top:10px;">
+        Must be served over HTTP even offline:
+        <div class="mono" style="margin-top:6px;">python -m http.server 8000</div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid rgba(127,127,127,.25); margin:12px 0;">
+
+      <label>Columns to display</label>
+      <select id="colsSelect" multiple size="9" disabled></select>
+      <div class="small">Ctrl/Cmd-click to multi-select.</div>
+
+      <div class="row" style="margin-top:10px;">
+        <div>
+          <label>Sort column</label>
+          <select id="sortCol" disabled></select>
+        </div>
+        <div>
+          <label>Sort direction</label>
+          <select id="sortDir" disabled>
+            <option value="DESC">DESC</option>
+            <option value="ASC">ASC</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="row3">
+        <div>
+          <label>Limit (top N)</label>
+          <input id="limit" type="number" value="100" min="1" step="1" />
+        </div>
+        <div>
+          <label>Offset</label>
+          <input id="offset" type="number" value="0" min="0" step="1" />
+        </div>
+        <div>
+          <label>Sample (%)</label>
+          <input id="samplePct" type="number" value="0" min="0" max="100" step="0.1" />
+        </div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid rgba(127,127,127,.25); margin:12px 0;">
+
+      <label>Regex filter (RE2)</label>
+      <div class="row">
+        <div><select id="regexCol" disabled></select></div>
+        <div><input id="regexPat" placeholder="e.g. (?i)john|jon" /></div>
+      </div>
+
+      <label>Find value</label>
+      <div class="row">
+        <div><select id="findCol" disabled></select></div>
+        <div><input id="findVal" placeholder="exact or substring" /></div>
+      </div>
+      <div class="row">
+        <div>
+          <select id="findMode" disabled>
+            <option value="contains">contains</option>
+            <option value="exact">exact</option>
+          </select>
+        </div>
+        <div class="actions" style="justify-content:flex-end;">
+          <button id="btnQuery" class="primary" disabled>Run query</button>
+        </div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid rgba(127,127,127,.25); margin:12px 0;">
+
+      <label>Distance review</label>
+      <div class="row">
+        <div><select id="distCol" disabled></select></div>
+        <div><input id="distAnchor" placeholder="Anchor value to compare against" /></div>
+      </div>
+      <div class="row">
+        <div class="hint">Adds computed <span class="mono">__dist</span> using damerau_levenshtein().</div>
+        <div class="actions" style="justify-content:flex-end;">
+          <button id="btnToggleDist" disabled>Toggle distance</button>
+        </div>
+      </div>
+
+      <hr style="border:none;border-top:1px solid rgba(127,127,127,.25); margin:12px 0;">
+
+      <label>Column statistics</label>
+      <div class="row">
+        <div>
+          <label>Top K values</label>
+          <input id="topK" type="number" value="10" min="1" step="1" />
+        </div>
+        <div class="actions" style="align-items:end; justify-content:flex-end;">
+          <button id="btnStats" class="primary" disabled>Compute stats</button>
+        </div>
+      </div>
+
+      <label style="margin-top:12px;">Log</label>
+      <div class="log mono" id="log"></div>
+    </div>
+
+    <!-- RIGHT: results -->
+    <div class="card">
+      <div class="split">
+        <div>
+          <div class="pill">SQL editor</div>
+          <textarea id="sqlEditor" class="mono" style="height: 240px; resize: vertical;" spellcheck="false"></textarea>
+          <div class="actions" style="margin-top:8px;">
+            <button id="btnRunSQL" class="primary" disabled>Run SQL</button>
+            <button id="btnResetSQL" disabled>Reset</button>
+          </div>
+          <div class="small muted">Uses Arrow-native rendering (no res.toArray()).</div>
+        </div>
+        <div>
+          <div class="pill">Stats</div>
+          <div class="log mono" id="statsOut" style="max-height: 240px;"></div>
+        </div>
+      </div>
+
+      <div style="margin-top: 12px;">
+        <div class="pill">Results</div>
+        <div class="tblwrap" id="tblWrap">
+          <table id="resultsTable"></table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script type="module">
+  import * as duckdb from "./duckdb-browser.mjs";
+  import { tableFromIPC } from "apache-arrow"; // provided by Arrow.dom.mjs
+
+  // absolute URLs relative to this HTML file
+  const here = new URL(".", import.meta.url);
+
+  let db = null;
+  let conn = null;
+  let sourceName = null;
+  let sourceRel = null;
+  let columns = [];
+  let useDistance = false;
+
+  // Arrow-native: keep last result as Arrow Table + column vectors
+  let lastArrowTable = null;
+  let lastRenderCols = [];
+  let lastRowCount = 0;
+
+  // ---- UI helpers
+  const $ = (id) => document.getElementById(id);
+  const logEl = $("log");
+  const statsEl = $("statsOut");
+  const statusPill = $("statusPill");
+  const progressLine = $("progressLine");
+  const topLoadWrap = $("topLoadWrap");
+
+  function setStatus(msg) { statusPill.textContent = "Status: " + msg; }
+  function setProgress(msg) { progressLine.textContent = msg || ""; }
+
+  function log(msg) {
+    logEl.textContent += msg + "\n";
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function startLoading(label = "working…") {
+    topLoadWrap.classList.add("active");
+    setStatus(label);
+  }
+  function stopLoading(doneLabel = "ready") {
+    topLoadWrap.classList.remove("active");
+    setStatus(doneLabel);
+    setProgress("");
+  }
+
+  function escIdent(name) { return '"' + String(name).replaceAll('"', '""') + '"'; }
+  function sqlStr(s) { return "'" + String(s).replaceAll("'", "''") + "'"; }
+
+  function fillSelect(sel, items, isMulti) {
+    sel.innerHTML = "";
+    for (const it of items) {
+      const opt = document.createElement("option");
+      opt.value = it;
+      opt.textContent = it;
+      sel.appendChild(opt);
+    }
+    sel.multiple = !!isMulti;
+    if (isMulti) {
+      for (let i = 0; i < sel.options.length; i++) {
+        sel.options[i].selected = i < Math.min(8, sel.options.length);
+      }
+    }
+  }
+
+  function getSelectedColumns() {
+    const sel = $("colsSelect");
+    const picked = Array.from(sel.selectedOptions).map(o => o.value);
+    return picked.length ? picked : columns.slice(0, Math.min(8, columns.length));
+  }
+
+  function getSampleClause() {
+    const pct = parseFloat($("samplePct").value || "0");
+    if (!pct || pct <= 0) return "";
+    return ` USING SAMPLE ${pct} PERCENT (bernoulli)`;
+  }
+
+  function buildWhereClauses() {
+    const where = [];
+
+    const regexCol = $("regexCol").value;
+    const regexPat = ($("regexPat").value || "").trim();
+    if (regexPat) {
+      where.push(`regexp_matches(CAST(${escIdent(regexCol)} AS VARCHAR), ${sqlStr(regexPat)})`);
+    }
+
+    const findCol = $("findCol").value;
+    const findVal = ($("findVal").value || "").trim();
+    const findMode = $("findMode").value;
+    if (findVal) {
+      if (findMode === "exact") {
+        where.push(`CAST(${escIdent(findCol)} AS VARCHAR) = ${sqlStr(findVal)}`);
+      } else {
+        where.push(`CAST(${escIdent(findCol)} AS VARCHAR) LIKE '%' || ${sqlStr(findVal)} || '%'`);
+      }
+    }
+    return where;
+  }
+
+  function buildQuerySQL() {
+    const pickedCols = getSelectedColumns();
+    const sortCol = $("sortCol").value;
+    const sortDir = $("sortDir").value;
+    const lim = Math.max(1, parseInt($("limit").value || "100", 10));
+    const off = Math.max(0, parseInt($("offset").value || "0", 10));
+    const sample = getSampleClause();
+    const where = buildWhereClauses();
+
+    const ridExpr = `hash(${pickedCols.map(c => `COALESCE(CAST(${escIdent(c)} AS VARCHAR), '')`).join(" || '␟' || ")}) AS __row_id`;
+
+    let distSelect = "";
+    if (useDistance) {
+      const distCol = $("distCol").value;
+      const anchor = ($("distAnchor").value || "").trim();
+      distSelect = `, damerau_levenshtein(
+        lower(trim(COALESCE(CAST(${escIdent(distCol)} AS VARCHAR), ''))),
+        lower(trim(${sqlStr(anchor)}))
+      ) AS __dist`;
+    }
+
+    const selectCols = pickedCols.map(c => `${escIdent(c)} AS ${escIdent(c)}`).join(", ");
+
+    const base = `
+      SELECT ${ridExpr}, ${selectCols}${distSelect}
+      FROM ${sourceRel}
+      ${sample}
+      ${where.length ? "WHERE " + where.join(" AND ") : ""}
+    `;
+
+    const orderBy = useDistance
+      ? `ORDER BY __dist ASC, ${escIdent(sortCol)} ${sortDir}`
+      : `ORDER BY ${escIdent(sortCol)} ${sortDir}`;
+
+    return `${base} ${orderBy} LIMIT ${lim} OFFSET ${off}`;
+  }
+
+  // ---- Arrow helpers (avoid JS object explosion)
+  function arrowTableFromDuckdbResult(res) {
+    // duckdb-wasm returns an Arrow IPC buffer in many builds as res.toArrayBuffer()
+    // Some builds already return Arrow Table-like. We'll support both.
+    if (res && typeof res.toArrayBuffer === "function") {
+      const buf = res.toArrayBuffer();
+      return tableFromIPC(buf);
+    }
+    // If it looks like an Arrow Table already
+    if (res && res.schema && (typeof res.getChild === "function" || typeof res.getColumn === "function")) {
+      return res;
+    }
+    throw new Error("Unexpected query result type (expected Arrow).");
+  }
+
+  function arrowGetColumn(table, name) {
+    if (!table) return null;
+    if (typeof table.getChild === "function") return table.getChild(name);
+    if (typeof table.getColumn === "function") return table.getColumn(name);
+    // fallback: map by schema index
+    const idx = table.schema?.fields?.findIndex(f => f.name === name) ?? -1;
+    if (idx >= 0 && typeof table.getChildAt === "function") return table.getChildAt(idx);
+    return null;
+  }
+
+  function arrowValue(vec, rowIdx) {
+    // Arrow Vector API: get(rowIdx)
+    try {
+      const v = vec.get(rowIdx);
+      return (v === null || v === undefined) ? "" : String(v);
+    } catch {
+      return "";
+    }
+  }
+
+  // ---- Render (chunked, Arrow-native)
+  async function renderArrowTable(table) {
+    const resultsTable = $("resultsTable");
+    resultsTable.innerHTML = "";
+
+    if (!table) {
+      resultsTable.innerHTML = "<tr><td style='padding:12px;'>No rows.</td></tr>";
+      return;
+    }
+
+    const colNames = lastRenderCols;
+    const rowCount = table.numRows ?? 0;
+    lastRowCount = rowCount;
+
+    if (!rowCount) {
+      resultsTable.innerHTML = "<tr><td style='padding:12px;'>No rows. Adjust filters, try a sample, or change sort.</td></tr>";
+      return;
+    }
+
+    // Build vectors once
+    const vectors = colNames.map(c => arrowGetColumn(table, c));
+
+    // Header
+    const thead = document.createElement("thead");
+    const trh = document.createElement("tr");
+    for (const c of colNames) {
+      const th = document.createElement("th");
+      th.textContent = c;
+
+      // Click-to-sort (updates left sort controls then reruns)
+      th.addEventListener("click", () => {
+        // Toggle sort on same column
+        const current = $("sortCol").value;
+        if (current === c) {
+          $("sortDir").value = ($("sortDir").value === "ASC") ? "DESC" : "ASC";
+        } else {
+          $("sortCol").value = c;
+          $("sortDir").value = "DESC";
+        }
+        runBuiltQuery();
+      });
+
+      trh.appendChild(th);
+    }
+    thead.appendChild(trh);
+    resultsTable.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    resultsTable.appendChild(tbody);
+
+    // Chunked body render
+    const CHUNK = 300; // adjust if you want
+    let i = 0;
+
+    return await new Promise((resolve) => {
+      const step = () => {
+        const t0 = performance.now();
+
+        // render a few rows per frame
+        while (i < rowCount && (performance.now() - t0) < 12) {
+          const tr = document.createElement("tr");
+          for (let c = 0; c < colNames.length; c++) {
+            const td = document.createElement("td");
+            td.textContent = vectors[c] ? arrowValue(vectors[c], i) : "";
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          i++;
+        }
+
+        // progress estimate during render
+        const pct = Math.min(100, Math.round((i / rowCount) * 100));
+        setProgress(`rendering table… ${i.toLocaleString()}/${rowCount.toLocaleString()} (${pct}%)`);
+
+        if (i < rowCount) {
+          requestAnimationFrame(step);
+        } else {
+          setProgress(`table rendered: ${rowCount.toLocaleString()} row(s)`);
+          resolve();
+        }
+      };
+
+      requestAnimationFrame(step);
+    });
+  }
+
+  async function runSQL(sql) {
+    if (!conn) throw new Error("DuckDB not initialized.");
+    startLoading("querying…");
+    setProgress("running SQL…");
+
+    log("Running query…");
+
+    // Execute
+    const res = await conn.query(sql);
+
+    // Convert to Arrow Table without toArray()
+    setProgress("decoding Arrow…");
+    const tbl = arrowTableFromDuckdbResult(res);
+    lastArrowTable = tbl;
+
+    // NOTE: log the count *before* render, per your preference,
+    // but keep loader running until table render finishes.
+    const n = tbl.numRows ?? 0;
+    log(`Returned ${n.toLocaleString()} row(s).`);
+
+    // Render
+    setProgress("rendering table…");
+    await renderArrowTable(tbl);
+
+    stopLoading("ready");
+  }
+
+  async function runBuiltQuery() {
+    if (!conn || !sourceRel) return;
+
+    if (useDistance) {
+      const anchor = ($("distAnchor").value || "").trim();
+      if (!anchor) { log("Distance mode ON but anchor is empty."); stopLoading("ready"); return; }
+    }
+
+    const sql = buildQuerySQL();
+    $("sqlEditor").value = sql.trim();
+    await runSQL(sql);
+  }
+
+  async function computeStats() {
+    if (!conn || !sourceRel) return;
+
+    const pickedCols = getSelectedColumns();
+    const topK = Math.max(1, parseInt($("topK").value || "10", 10));
+    const sample = getSampleClause();
+
+    statsEl.textContent = "";
+    startLoading("stats…");
+    setProgress("computing stats…");
+    log("Computing stats…");
+
+    const overall = await conn.query(`SELECT COUNT(*) AS rows FROM ${sourceRel} ${sample}`);
+    const oTbl = arrowTableFromDuckdbResult(overall);
+    const rowsVec = arrowGetColumn(oTbl, "rows");
+    const totalRows = rowsVec ? rowsVec.get(0) : null;
+
+    const out = [];
+    out.push(`Rows (sampled if Sample% > 0): ${totalRows}`);
+
+    for (const c of pickedCols) {
+      const ident = escIdent(c);
+
+      const basic = await conn.query(`
+        SELECT
+          SUM(CASE WHEN ${ident} IS NULL THEN 1 ELSE 0 END) AS nulls,
+          approx_count_distinct(${ident}) AS approx_distinct
+        FROM ${sourceRel}
+        ${sample}
+      `);
+      const bTbl = arrowTableFromDuckdbResult(basic);
+      const nulls = arrowGetColumn(bTbl, "nulls")?.get(0);
+      const approxDistinct = arrowGetColumn(bTbl, "approx_distinct")?.get(0);
+
+      out.push("");
+      out.push(`== ${c} ==`);
+      out.push(`nulls: ${nulls} | approx_distinct: ${approxDistinct}`);
+
+      const top = await conn.query(`
+        SELECT CAST(${ident} AS VARCHAR) AS v, COUNT(*) AS n
+        FROM ${sourceRel}
+        ${sample}
+        GROUP BY 1
+        ORDER BY n DESC
+        LIMIT ${topK}
+      `);
+      const tTbl = arrowTableFromDuckdbResult(top);
+      const vVec = arrowGetColumn(tTbl, "v");
+      const nVec = arrowGetColumn(tTbl, "n");
+
+      out.push("top values:");
+      for (let i = 0; i < (tTbl.numRows ?? 0); i++) {
+        const n = nVec ? nVec.get(i) : "";
+        const v = vVec ? vVec.get(i) : "";
+        out.push(`  ${String(n).padStart(8)}  ${v ?? ""}`);
+      }
+    }
+
+    statsEl.textContent = out.join("\n");
+    log("Stats done.");
+    stopLoading("ready");
+  }
+
+  function toggleDistance() {
+    const anchor = ($("distAnchor").value || "").trim();
+    if (!useDistance && !anchor) {
+      alert("Enter an anchor value first.");
+      return;
+    }
+    useDistance = !useDistance;
+    log(useDistance ? "Distance mode ON (adds __dist)" : "Distance mode OFF");
+  }
+
+  async function initDuckDB() {
+    setStatus("initializing…");
+    startLoading("initializing…");
+    setProgress("booting DuckDB (MVP)…");
+    log("Initializing DuckDB (MVP)…");
+
+    const wasmUrl = new URL("./duckdb-mvp.wasm", here).toString();
+    const workerUrl = new URL("./duckdb-browser-mvp.worker.js", here).toString();
+
+    log("Worker URL: " + workerUrl);
+    log("WASM URL:   " + wasmUrl);
+
+    // Check wasm reachable
+    const r = await fetch(wasmUrl, { cache: "no-store" });
+    log(`WASM fetch check: ${r.status} ${r.statusText}`);
+    if (!r.ok) throw new Error("WASM is not reachable at: " + wasmUrl);
+
+    const worker = new Worker(workerUrl, { type: "module" });
+
+    db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
+    await db.instantiate(wasmUrl);
+
+    conn = await db.connect();
+    log("DuckDB ready. Version: " + await db.getVersion());
+    stopLoading("ready");
+    $("btnLoad").disabled = false;
+    $("btnRunSQL").disabled = false;
+    $("btnResetSQL").disabled = false;
+  }
+
+  async function registerParquet() {
+    if (!db || !conn) throw new Error("DuckDB not initialized.");
+
+    const file = $("fileInput").files?.[0] || null;
+    if (!file) throw new Error("Pick a local Parquet file.");
+
+    startLoading("registering…");
+    setProgress("registering parquet…");
+
+    statsEl.textContent = "";
+    $("resultsTable").innerHTML = "";
+    lastArrowTable = null;
+
+    sourceName = file.name;
+    try { db.dropFile(sourceName); } catch (e) {}
+
+    log(`Registering file: ${sourceName}`);
+
+    try {
+      await db.registerFileHandle(sourceName, file, duckdb.DuckDBDataProtocol.BROWSER_FILEREADER, true);
+    } catch (e) {
+      log("registerFileHandle failed, falling back to registerFileBuffer (loads into memory).");
+      const buf = new Uint8Array(await file.arrayBuffer());
+      await db.registerFileBuffer(sourceName, buf);
+    }
+
+    sourceRel = `read_parquet(${sqlStr(sourceName)})`;
+
+    log("Inspecting schema…");
+    setProgress("inspecting schema…");
+
+    const schemaRes = await conn.query(`DESCRIBE SELECT * FROM ${sourceRel}`);
+    const sTbl = arrowTableFromDuckdbResult(schemaRes);
+    const colVec = arrowGetColumn(sTbl, "column_name");
+
+    columns = [];
+    for (let i = 0; i < (sTbl.numRows ?? 0); i++) {
+      columns.push(String(colVec.get(i)));
+    }
+
+    if (!columns.length) throw new Error("No columns detected. Invalid Parquet?");
+
+    fillSelect($("colsSelect"), columns, true);
+    fillSelect($("sortCol"), columns, false);
+    fillSelect($("regexCol"), columns, false);
+    fillSelect($("findCol"), columns, false);
+    fillSelect($("distCol"), columns, false);
+
+    $("sortCol").value = columns[0];
+    $("regexCol").value = columns[0];
+    $("findCol").value = columns[0];
+    $("distCol").value = columns[0];
+
+    for (const id of ["colsSelect","sortCol","sortDir","regexCol","findCol","findMode","distCol"]) {
+      $(id).disabled = false;
+    }
+    $("btnQuery").disabled = false;
+    $("btnStats").disabled = false;
+    $("btnToggleDist").disabled = false;
+
+    setStatus(`loaded ${sourceName} (${columns.length} cols)`);
+    log(`Loaded ${sourceName} with ${columns.length} columns.`);
+
+    // Seed SQL editor with a sane query
+    const seed = buildQuerySQL().trim();
+    $("sqlEditor").value = seed;
+
+    stopLoading("ready");
+
+    // auto-run first query
+    await runBuiltQuery();
+  }
+
+  // ---- Wire up buttons
+  $("btnInit").addEventListener("click", async () => {
+    try {
+      $("btnInit").disabled = true;
+      await initDuckDB();
+    } catch (e) {
+      console.error(e);
+      log("Init error: " + (e?.message || e));
+      stopLoading("error");
+      $("btnInit").disabled = false;
+    }
+  });
+
+  $("btnLoad").addEventListener("click", async () => {
+    try {
+      $("btnLoad").disabled = true;
+      await registerParquet();
+      $("btnLoad").disabled = false;
+    } catch (e) {
+      console.error(e);
+      log("Load error: " + (e?.message || e));
+      stopLoading("error");
+      $("btnLoad").disabled = false;
+    }
+  });
+
+  $("btnQuery").addEventListener("click", async () => {
+    try { await runBuiltQuery(); }
+    catch (e) { console.error(e); log("Query error: " + (e?.message || e)); stopLoading("ready"); }
+  });
+
+  $("btnToggleDist").addEventListener("click", async () => {
+    toggleDistance();
+    await runBuiltQuery();
+  });
+
+  $("btnStats").addEventListener("click", async () => {
+    try { await computeStats(); }
+    catch (e) { console.error(e); log("Stats error: " + (e?.message || e)); stopLoading("ready"); }
+  });
+
+  $("btnRunSQL").addEventListener("click", async () => {
+    try {
+      if (!conn) return;
+      const sql = $("sqlEditor").value || "";
+      // best-effort: detect columns from editor result by asking Arrow schema after query
+      // We'll render using whatever columns come back.
+      await runSQLWithDynamicCols(sql);
+    } catch (e) {
+      console.error(e);
+      log("SQL error: " + (e?.message || e));
+      stopLoading("ready");
+    }
+  });
+
+  $("btnResetSQL").addEventListener("click", async () => {
+    if (!sourceRel) return;
+    $("sqlEditor").value = buildQuerySQL().trim();
+  });
+
+  async function runSQLWithDynamicCols(sql) {
+    startLoading("querying…");
+    setProgress("running SQL…");
+    log("Running SQL editor…");
+
+    const res = await conn.query(sql);
+    const tbl = arrowTableFromDuckdbResult(res);
+
+    // Derive columns from Arrow schema
+    const fields = tbl.schema?.fields ?? [];
+    lastRenderCols = fields.map(f => f.name);
+
+    lastArrowTable = tbl;
+    const n = tbl.numRows ?? 0;
+    log(`Returned ${n.toLocaleString()} row(s).`);
+
+    setProgress("rendering table…");
+    await renderArrowTable(tbl);
+    stopLoading("ready");
+  }
+
+  // Auto rerun query on changes (once loaded) – keep it conservative
+  for (const id of ["limit","offset","sortCol","sortDir","regexCol","findCol","findMode","samplePct","distCol","distAnchor","colsSelect"]) {
+    $(id).addEventListener("change", () => { if (conn && sourceRel) runBuiltQuery(); });
+  }
+  // Regex/find text inputs: only rerun when user pauses typing
+  function debounce(fn, ms) {
+    let t = null;
+    return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+  }
+  const debouncedRun = debounce(() => { if (conn && sourceRel) runBuiltQuery(); }, 350);
+  $("regexPat").addEventListener("input", debouncedRun);
+  $("findVal").addEventListener("input", debouncedRun);
+
+  // When running built query, render columns in the same order as query SELECT list
+  function setRenderColsForBuiltQuery() {
+    const pickedCols = getSelectedColumns();
+    const cols = ["__row_id", ...pickedCols];
+    if (useDistance) cols.push("__dist");
+    lastRenderCols = cols;
+  }
+
+  // Wrap runBuiltQuery to ensure render columns are set
+  const _runBuiltQuery = runBuiltQuery;
+  runBuiltQuery = async function() {
+    setRenderColsForBuiltQuery();
+    return await _runBuiltQuery();
+  };
+
+  setStatus("not initialized");
+  setProgress("");
+  log("1) Start server. 2) Init DuckDB. 3) Pick Parquet. 4) Register + Inspect.");
+</script>
+</body>
+</html>

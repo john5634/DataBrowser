@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>🧪 Synthetic Parquet Generator (DuckDB-Wasm, Offline)</title>
+
+  <style>
+    :root { color-scheme: dark light; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      margin: 0; padding: 16px;
+      background: radial-gradient(1200px 700px at 10% 0%, rgba(0,128,255,.10), transparent 55%),
+                  radial-gradient(900px 600px at 100% 10%, rgba(255,0,170,.08), transparent 60%),
+                  rgba(10,10,12,1);
+      color: rgba(255,255,255,.92);
+    }
+    h1 { margin: 0 0 12px; font-size: 20px; letter-spacing: .2px; }
+    .grid { display: grid; gap: 12px; grid-template-columns: 440px 1fr; align-items: start; }
+    .card {
+      border: 1px solid rgba(127,127,127,.35);
+      border-radius: 14px;
+      padding: 12px;
+      background: rgba(127,127,127,.06);
+      box-shadow: 0 10px 30px rgba(0,0,0,.25);
+      backdrop-filter: blur(8px);
+    }
+    label { display:block; font-size: 12px; opacity: .85; margin: 10px 0 4px; }
+    input, select, button, textarea {
+      width: 100%; box-sizing: border-box; padding: 9px 10px;
+      border-radius: 12px;
+      border: 1px solid rgba(127,127,127,.35);
+      background: rgba(0,0,0,.18);
+      color: inherit;
+      outline: none;
+    }
+    textarea { min-height: 96px; resize: vertical; }
+    button { cursor: pointer; font-weight: 720; }
+    button.primary { background: rgba(0,128,255,.18); border-color: rgba(0,128,255,.40); }
+    button.danger  { background: rgba(255,0,90,.14); border-color: rgba(255,0,90,.35); }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .hint { font-size: 12px; opacity: .78; line-height: 1.35; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .row { display:grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .row3 { display:grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+    .actions { display:flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .actions > button { width: auto; flex: 1 1 auto; }
+    .pill {
+      display:inline-flex; gap:8px; align-items:center;
+      padding: 4px 10px; border-radius: 999px;
+      border: 1px solid rgba(127,127,127,.35);
+      font-size: 12px; opacity: .95;
+      background: rgba(0,0,0,.18);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(255,255,255,.35); }
+    .dot.ok { background: rgba(0,255,170,.85); }
+    .dot.bad { background: rgba(255,80,120,.85); }
+    .log {
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow: auto;
+      background: rgba(0,0,0,.25);
+      border-radius: 12px;
+      padding: 10px;
+      border: 1px solid rgba(127,127,127,.25);
+    }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { border-bottom: 1px solid rgba(127,127,127,.25); padding: 6px 8px; vertical-align: top; font-size: 12px; }
+    th {
+      position: sticky; top: 0;
+      background: rgba(20,20,24,.92);
+      backdrop-filter: blur(8px);
+      text-align: left;
+      z-index: 2;
+    }
+    .tblwrap {
+      max-height: 62vh;
+      overflow: auto;
+      border-radius: 12px;
+      border: 1px solid rgba(127,127,127,.25);
+      margin-top: 8px;
+      background: rgba(0,0,0,.15);
+    }
+    hr { border: none; border-top: 1px solid rgba(127,127,127,.25); margin: 12px 0; }
+    .small { font-size: 11px; opacity: .75; }
+    .okbox { color: rgba(0,255,170,.9); }
+    .warnbox { color: rgba(255,200,0,.95); }
+  </style>
+
+  <!-- If you already have these vendor files, keep this importmap.
+       If you don't, remove this block and let it load however your duckdb-browser.mjs expects. -->
+  <script type="importmap">
+  {
+    "imports": {
+      "apache-arrow": "./vendor/apache-arrow/Arrow.dom.mjs",
+      "tslib": "./vendor/tslib/tslib.es6.mjs",
+      "flatbuffers": "./vendor/flatbuffers/mjs/flatbuffers.js"
+    }
+  }
+  </script>
+</head>
+
+<body>
+  <h1>🦆 Synthetic Parquet Generator (Offline DuckDB-Wasm)</h1>
+
+  <div class="grid">
+    <!-- LEFT -->
+    <div class="card">
+      <div class="pill" id="statusPill"><span id="statusDot" class="dot"></span><span id="statusText">Status: not initialized</span></div>
+
+      <div class="hint" style="margin-top:10px;">
+        Run this from a local HTTP server:
+        <div class="mono" style="margin-top:6px;">python -m http.server 8000</div>
+        Put <span class="mono">gen.html</span> next to:
+        <span class="mono">duckdb-browser.mjs</span>, <span class="mono">duckdb-mvp.wasm</span>, <span class="mono">duckdb-browser-mvp.worker.js</span>
+        (optionally EH equivalents).
+      </div>
+
+      <div class="actions">
+        <button class="primary" id="btnInit" onclick="initDuckDB()">Init DuckDB</button>
+        <button id="btnReset" class="danger" onclick="hardReset()" disabled>Reset</button>
+      </div>
+
+      <hr>
+
+      <label>Rows</label>
+      <input id="rows" type="number" value="4000000" min="1" step="1" />
+
+      <div class="row">
+        <div>
+          <label>Junk % (0-100)</label>
+          <input id="junkPct" type="number" value="10" min="0" max="100" step="0.1" />
+        </div>
+        <div>
+          <label>Seed (deterministic)</label>
+          <input id="seed" type="number" value="1337" min="0" step="1" />
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Output file name</label>
+          <input id="outName" value="synthetic.parquet" />
+        </div>
+        <div>
+          <label>Compression</label>
+          <select id="compression">
+            <option value="ZSTD" selected>ZSTD</option>
+            <option value="SNAPPY">SNAPPY</option>
+            <option value="UNCOMPRESSED">UNCOMPRESSED</option>
+          </select>
+        </div>
+      </div>
+
+      <label>Schema preset</label>
+      <select id="preset">
+        <option value="people" selected>People-ish (name/email/phone/ssn/address)</option>
+        <option value="simple">Simple (id/value/category/timestamp)</option>
+      </select>
+
+      <div class="actions">
+        <button class="primary" id="btnGen" onclick="generateTable()" disabled>Generate table</button>
+        <button class="primary" id="btnPreview" onclick="previewRows()" disabled>Preview 100</button>
+        <button class="primary" id="btnExport" onclick="exportParquet()" disabled>Export + Download Parquet</button>
+      </div>
+
+      <div class="small" style="margin-top:6px;">
+        Tip: 4,000,000 rows can still take a bit in the browser. If it feels heavy, try 1,000,000 first.
+      </div>
+
+      <hr>
+
+      <label>Log</label>
+      <div class="log mono" id="log"></div>
+    </div>
+
+    <!-- RIGHT -->
+    <div class="card">
+      <div class="row" style="align-items: end;">
+        <div>
+          <div class="pill">SQL (last)</div>
+          <div class="log mono" id="sqlOut" style="max-height: 240px;"></div>
+        </div>
+        <div>
+          <div class="pill">Info</div>
+          <div class="log mono" id="infoOut" style="max-height: 240px;"></div>
+        </div>
+      </div>
+
+      <div style="margin-top: 12px;">
+        <div class="pill">Preview</div>
+        <div class="tblwrap">
+          <table id="resultsTable"></table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script type="module">
+  import * as duckdb from "./duckdb-browser.mjs";
+
+  // ---- state
+  const here = new URL(".", import.meta.url);
+  let db = null;
+  let conn = null;
+  let currentTable = null;
+
+  // ---- UI
+  const $ = (id) => document.getElementById(id);
+  const logEl = $("log");
+  const sqlEl = $("sqlOut");
+  const infoEl = $("infoOut");
+  const statusText = $("statusText");
+  const statusDot = $("statusDot");
+
+  function setStatus(msg, kind = "neutral") {
+    statusText.textContent = "Status: " + msg;
+    statusDot.classList.remove("ok", "bad");
+    if (kind === "ok") statusDot.classList.add("ok");
+    if (kind === "bad") statusDot.classList.add("bad");
+  }
+
+  function log(msg) {
+    logEl.textContent += msg + "\n";
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function setSQL(sql) { sqlEl.textContent = (sql || "").trim(); }
+  function setInfo(txt) { infoEl.textContent = (txt || "").trim(); }
+
+  function escIdent(name) { return '"' + String(name).replaceAll('"', '""') + '"'; }
+  function sqlStr(s) { return "'" + String(s).replaceAll("'", "''") + "'"; }
+
+  function clearTable() {
+    $("resultsTable").innerHTML = "";
+  }
+
+  function renderTable(rows) {
+    const table = $("resultsTable");
+    table.innerHTML = "";
+    if (!rows || !rows.length) {
+      table.innerHTML = "<tr><td style='padding:12px;'>No rows.</td></tr>";
+      return;
+    }
+    const cols = Object.keys(rows[0]);
+
+    const thead = document.createElement("thead");
+    const trh = document.createElement("tr");
+    for (const c of cols) {
+      const th = document.createElement("th");
+      th.textContent = c;
+      trh.appendChild(th);
+    }
+    thead.appendChild(trh);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const r of rows) {
+      const tr = document.createElement("tr");
+      for (const c of cols) {
+        const td = document.createElement("td");
+        const v = r[c];
+        td.textContent = (v === null || v === undefined) ? "" : String(v);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+  }
+
+  async function urlExists(u) {
+    try {
+      const r = await fetch(u, { cache: "no-store" });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // This is the key: don't manually new Worker() a mismatched file.
+  // We select a bundle ONLY if the corresponding files exist, then use duckdb.createWorker()
+  async function initDuckDB_impl() {
+    setStatus("initializing…");
+    log("Init DuckDB…");
+
+    const localMVP = {
+      mainModule: new URL("./duckdb-mvp.wasm", here).toString(),
+      mainWorker: new URL("./duckdb-browser-mvp.worker.js", here).toString()
+    };
+
+    const localEH = {
+      mainModule: new URL("./duckdb-eh.wasm", here).toString(),
+      mainWorker: new URL("./duckdb-browser-eh.worker.js", here).toString()
+    };
+
+    // Only include EH bundle if BOTH files exist (prevents EH worker + MVP wasm mismatch)
+    const haveMVP = await urlExists(localMVP.mainModule) && await urlExists(localMVP.mainWorker);
+    const haveEH  = await urlExists(localEH.mainModule) && await urlExists(localEH.mainWorker);
+
+    if (!haveMVP) {
+      throw new Error(
+        "Missing MVP files. Need duckdb-mvp.wasm and duckdb-browser-mvp.worker.js next to gen.html"
+      );
+    }
+
+    const bundles = { mvp: localMVP };
+    if (haveEH) bundles.eh = localEH;
+
+    log("Local bundles:");
+    log("  MVP wasm:    " + localMVP.mainModule);
+    log("  MVP worker:  " + localMVP.mainWorker);
+    log("  EH available: " + (haveEH ? "yes" : "no (fine)"));
+
+    const chosen = await duckdb.selectBundle(bundles);
+    log("Selected bundle:");
+    log("  wasm:   " + chosen.mainModule);
+    log("  worker: " + chosen.mainWorker);
+
+    // createWorker() fetches the worker script and creates a blob URL for it,
+    // which avoids cross-origin worker construction issues.
+    const worker = await duckdb.createWorker(chosen.mainWorker);
+
+    db = new duckdb.AsyncDuckDB(new duckdb.ConsoleLogger(), worker);
+    await db.instantiate(chosen.mainModule);
+
+    conn = await db.connect();
+
+    const ver = await db.getVersion();
+    setStatus("ready", "ok");
+    log("DuckDB ready. Version: " + ver);
+
+    $("btnGen").disabled = false;
+    $("btnReset").disabled = false;
+
+    setInfo("DuckDB ready.\nVersion: " + ver + "\nBundle: " + chosen.mainModule.split("/").pop());
+  }
+
+async function generatePeopleSQL(n, junkPct, seed) {
+  const junkExpr = `((i::BIGINT + ${seed}) % 100) < ${junkPct}`;
+
+const firsts = `[
+  'John','Jennifer','Ava','Liam','Noah','Mia','Ethan','Sofia','Zoe','Leo','Nora','Elijah','Ivy','Aria','Mason','Lucas',
+  'Olivia','Emma','Amelia','Charlotte','Isabella','Mia','Evelyn','Harper','Camila','Gianna','Abigail','Luna','Ella','Elizabeth','Sofia','Emily',
+  'Aiden','Jackson','Logan','Mateo','Jacob','Lucas','Asher','Carter','Julian','Grayson','Leo','Jayden','Gabriel','Isaac','Lincoln','Anthony',
+  'Scarlett','Victoria','Madison','Grace','Chloe','Penelope','Layla','Riley','Zoey','Nina','Maya','Hazel','Violet','Aurora','Savannah','Stella'
+]`;
+
+const lasts = `[
+  'Smith','Johnson','Williams','Brown','Jones','Miller','Davis','Garcia','Martinez','Lopez','Wilson','Anderson','Thomas','Taylor','Moore','Jackson',
+  'Martin','Lee','Perez','Thompson','White','Harris','Sanchez','Clark','Ramirez','Lewis','Robinson','Walker','Young','Allen','King','Wright',
+  'Scott','Torres','Nguyen','Hill','Flores','Green','Adams','Nelson','Baker','Hall','Rivera','Campbell','Mitchell','Carter','Roberts','Gomez',
+  'Phillips','Evans','Turner','Diaz','Parker','Cruz','Edwards','Collins','Reyes','Stewart','Morris','Morales','Murphy','Cook','Rogers','Gutierrez'
+]`;
+
+const domains = `[
+  'example.com','sample.net','mail.test','corp.local','duck.dev','pear.com',
+  'outlook.test','gmail.test','yahoo.test','aol.test','proton.test','fastmail.test',
+  'company.test','enterprise.local','staging.local','devbox.local',
+  'student.edu','alumni.edu','mybiz.shop','storefront.test','billing.test','support.test','notify.test','ops.local'
+]`;
+
+const streets = `[
+  'Oak','Maple','Pine','Cedar','Birch','Elm','Sunset','Ridge','Lake','Hill','View','Park',
+  'Washington','Lincoln','Jefferson','Adams','Franklin','Madison','Jackson','Monroe','Grant','Roosevelt','Kennedy',
+  'Meadow','Forest','Valley','Canyon','River','Creek','Harbor','Bay','Ocean','Desert','Mountain','Summit',
+  'Willow','Aspen','Sycamore','Magnolia','Hawthorn','Juniper','Sequoia','Redwood','Palm','Cypress','Cottonwood',
+  'Broad','Main','Highland','Spring','Cherry','Walnut','College','Prospect','Front','Market','Center','Mill'
+]`;
+
+const suffix = `[
+  'St','Ave','Blvd','Rd','Ln','Dr',
+  'Ct','Pl','Way','Ter','Cir','Pkwy',
+  'Hwy','Trl','Pass','Loop'
+]`;
+
+const cities = `[
+  'Baltimore','Los Angeles','San Diego','Irvine','Riverside','Yucaipa','New York','Miami','Austin','Seattle','Chicago','Boston',
+  'San Francisco','San Jose','Sacramento','Fresno','Oakland','Long Beach','Anaheim','Santa Ana','Bakersfield','Stockton','Chula Vista','Henderson',
+  'Phoenix','Tucson','Mesa','Scottsdale','Denver','Aurora','Colorado Springs','Boulder','Dallas','Fort Worth','Houston','San Antonio',
+  'Orlando','Tampa','Jacksonville','Atlanta','Savannah','Charlotte','Raleigh','Nashville','Memphis','New Orleans','St. Louis','Kansas City',
+  'Minneapolis','Madison','Milwaukee','Detroit','Cleveland','Columbus','Cincinnati','Indianapolis','Pittsburgh','Philadelphia','Washington','Richmond',
+  'Portland','Salem','Boise','Salt Lake City','Las Vegas','Reno','Albuquerque','Honolulu'
+]`;
+
+// 50 states (2-letter)
+const states = `[
+  'AL','AK','AZ','AR','CA','CO','CT','DE','FL','GA',
+  'HI','ID','IL','IN','IA','KS','KY','LA','ME','MD',
+  'MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ',
+  'NM','NY','NC','ND','OH','OK','OR','PA','RI','SC',
+  'SD','TN','TX','UT','VT','VA','WA','WV','WI','WY'
+]`;
+
+
+  // BIGINT indices (fixes list_extract(VARCHAR[], UBIGINT))
+  const firstIx  = `CAST(1 + ((i::BIGINT + ${seed}) % 16) AS BIGINT)`;
+  const lastIx   = `CAST(1 + ((((i::BIGINT * 7) + ${seed}) % 16)) AS BIGINT)`;
+  const domIx    = `CAST(1 + ((((i::BIGINT * 13) + ${seed}) % 6)) AS BIGINT)`;
+  const streetIx = `CAST(1 + ((((i::BIGINT * 3) + ${seed}) % 12)) AS BIGINT)`;
+  const sufIx    = `CAST(1 + ((((i::BIGINT * 5) + ${seed}) % 6)) AS BIGINT)`;
+  const cityIx   = `CAST(1 + ((((i::BIGINT * 11) + ${seed}) % 12)) AS BIGINT)`;
+  const stateIx  = `CAST(1 + ((((i::BIGINT * 17) + ${seed}) % 10)) AS BIGINT)`;
+
+  const sql = `
+    CREATE OR REPLACE TABLE synth AS
+    SELECT
+      i::UBIGINT AS id,
+
+      CASE WHEN ${junkExpr} THEN '0000'
+           ELSE list_extract(${firsts}, ${firstIx}) END AS first_name,
+
+      CASE WHEN ${junkExpr} THEN '0000'
+           ELSE list_extract(${lasts}, ${lastIx}) END AS last_name,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 6) = 0 THEN '000@aol.com'
+             WHEN (i::BIGINT % 6) = 1 THEN 'no-at-symbol.com'
+             WHEN (i::BIGINT % 6) = 2 THEN 'x@'
+             WHEN (i::BIGINT % 6) = 3 THEN '   '
+             WHEN (i::BIGINT % 6) = 4 THEN 'null'
+             ELSE 'test@test'
+           END
+           ELSE lower(
+             list_extract(${firsts}, ${firstIx})
+             || '.' ||
+             list_extract(${lasts}, ${lastIx})
+             || '+' || cast(i as varchar)
+             || '@' ||
+             list_extract(${domains}, ${domIx})
+           ) END AS email,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 5) = 0 THEN '000-000-0000'
+             WHEN (i::BIGINT % 5) = 1 THEN '(999) 999-9999'
+             WHEN (i::BIGINT % 5) = 2 THEN '123'
+             WHEN (i::BIGINT % 5) = 3 THEN ''
+             ELSE 'N/A'
+           END
+           ELSE printf('%03d-%03d-%04d',
+             cast(((i::BIGINT * 37 + ${seed}) % 1000) as integer),
+             cast(((i::BIGINT * 101 + ${seed}) % 1000) as integer),
+             cast(((i::BIGINT * 10007 + ${seed}) % 10000) as integer)
+           ) END AS phone,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 5) = 0 THEN '000-00-0000'
+             WHEN (i::BIGINT % 5) = 1 THEN '111-11-1111'
+             WHEN (i::BIGINT % 5) = 2 THEN 'xxx-xx-xxxx'
+             WHEN (i::BIGINT % 5) = 3 THEN ''
+             ELSE 'N/A'
+           END
+           ELSE printf('%03d-%02d-%04d',
+             cast(((i::BIGINT * 97 + ${seed}) % 1000) as integer),
+             cast(((i::BIGINT * 53 + ${seed}) % 100) as integer),
+             cast(((i::BIGINT * 1009 + ${seed}) % 10000) as integer)
+           ) END AS ssn,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 6) = 0 THEN 'Not a real address'
+             WHEN (i::BIGINT % 6) = 1 THEN 'N/A'
+             WHEN (i::BIGINT % 6) = 2 THEN ''
+             WHEN (i::BIGINT % 6) = 3 THEN '123 Fake St'
+             WHEN (i::BIGINT % 6) = 4 THEN 'UNKNOWN'
+             ELSE NULL
+           END
+           ELSE cast(((i::BIGINT * 19 + ${seed}) % 9999) as varchar) || ' ' ||
+                list_extract(${streets}, ${streetIx}) || ' ' ||
+                list_extract(${suffix}, ${sufIx})
+           END AS address,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 5) = 0 THEN 'N/A'
+             WHEN (i::BIGINT % 5) = 1 THEN ''
+             WHEN (i::BIGINT % 5) = 2 THEN '????'
+             WHEN (i::BIGINT % 5) = 3 THEN 'Nowhereville'
+             ELSE 'null'
+           END
+           ELSE list_extract(${cities}, ${cityIx})
+           END AS city,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 5) = 0 THEN 'NA'
+             WHEN (i::BIGINT % 5) = 1 THEN ''
+             WHEN (i::BIGINT % 5) = 2 THEN '??'
+             WHEN (i::BIGINT % 5) = 3 THEN 'XX'
+             ELSE 'null'
+           END
+           ELSE list_extract(${states}, ${stateIx})
+           END AS state,
+
+      CASE WHEN ${junkExpr} THEN
+           CASE
+             WHEN (i::BIGINT % 5) = 0 THEN '00000'
+             WHEN (i::BIGINT % 5) = 1 THEN ''
+             WHEN (i::BIGINT % 5) = 2 THEN 'ABCDE'
+             WHEN (i::BIGINT % 5) = 3 THEN '999'
+             ELSE 'null'
+           END
+           ELSE lpad(cast(((i::BIGINT * 23 + ${seed}) % 100000) as varchar), 5, '0')
+           END AS zip,
+
+      (timestamp '2020-01-01'
+        + ((i::BIGINT + ${seed}) % (365*5)) * interval 1 day
+        + ((i::BIGINT * 97 + ${seed}) % 86400) * interval 1 second
+      ) AS created_at,
+
+      (${junkExpr})::BOOLEAN AS is_junk
+
+    FROM range(${n}) t(i);
+  `;
+  return sql;
+}
+
+async function generateSimpleSQL(n, junkPct, seed) {
+  const junkExpr = `((i::BIGINT + ${seed}) % 100) < ${junkPct}`;
+  const cats = `['alpha','beta','gamma','delta','omega']`;
+  const catIx = `CAST(1 + ((((i::BIGINT * 7) + ${seed}) % 5)) AS BIGINT)`;
+
+  const sql = `
+    CREATE OR REPLACE TABLE synth AS
+    SELECT
+      i::UBIGINT AS id,
+      CASE WHEN ${junkExpr} THEN NULL ELSE cast(((i::BIGINT * 13 + ${seed}) % 1000000) as BIGINT) END AS value_int,
+      CASE WHEN ${junkExpr} THEN 'junk' ELSE list_extract(${cats}, ${catIx}) END AS category,
+      CASE WHEN ${junkExpr} THEN '' ELSE sha256(cast(i as varchar) || ':' || cast(${seed} as varchar)) END AS hash,
+      (timestamp '2021-01-01'
+        + ((i::BIGINT + ${seed}) % (365*4)) * interval 1 day
+        + ((i::BIGINT * 19 + ${seed}) % 86400) * interval 1 second
+      ) AS created_at,
+      (${junkExpr})::BOOLEAN AS is_junk
+    FROM range(${n}) t(i);
+  `;
+  return sql;
+}
+
+
+  async function getRowCount() {
+    const res = await conn.query("SELECT COUNT(*) AS n FROM synth");
+    return res.toArray()[0]?.n ?? null;
+  }
+
+  async function preview_impl() {
+    if (!conn) throw new Error("Not initialized.");
+    if (!currentTable) throw new Error("Generate first.");
+
+    const sql = `SELECT * FROM synth LIMIT 100`;
+    setSQL(sql);
+    log("Previewing 100 rows…");
+    const res = await conn.query(sql);
+    const rows = res.toArray().map(x => ({ ...x }));
+    renderTable(rows);
+    log("Preview loaded.");
+  }
+
+  async function generate_impl() {
+    if (!conn) throw new Error("Not initialized.");
+
+    clearTable();
+    setInfo("");
+
+    const nRaw = Number($("rows").value || "0");
+    const n = Math.max(1, Math.floor(nRaw));
+
+    const junk = Math.max(0, Math.min(100, Number($("junkPct").value || "0")));
+    const seed = Math.max(0, Math.floor(Number($("seed").value || "0")));
+
+    const preset = $("preset").value;
+
+    setStatus("generating…");
+    log(`Generating table (rows=${n}, junk%=${junk}, seed=${seed}, preset=${preset})…`);
+
+    const sql = (preset === "simple")
+      ? await generateSimpleSQL(n, junk, seed)
+      : await generatePeopleSQL(n, junk, seed);
+
+    setSQL(sql);
+    const t0 = performance.now();
+    await conn.query(sql);
+    const t1 = performance.now();
+
+    currentTable = "synth";
+
+    const count = await getRowCount();
+    setStatus("table ready", "ok");
+    log(`Done. Rows: ${count}. Time: ${((t1 - t0)/1000).toFixed(2)}s`);
+
+    $("btnPreview").disabled = false;
+    $("btnExport").disabled = false;
+
+    setInfo(
+      `Table: synth\nRows: ${count}\nPreset: ${preset}\nJunk%: ${junk}\nSeed: ${seed}\n\nNext:\n- Preview 100\n- Export + Download`
+    );
+  }
+
+  async function export_impl() {
+    if (!db || !conn) throw new Error("Not initialized.");
+    if (!currentTable) throw new Error("Generate first.");
+
+    const outName = ($("outName").value || "synthetic.parquet").trim() || "synthetic.parquet";
+    const comp = $("compression").value || "ZSTD";
+
+    setStatus("exporting…");
+    log(`Exporting to Parquet: ${outName} (compression=${comp})…`);
+
+    // Clean up old output if it exists
+    try { await conn.query(`CALL drop_file(${sqlStr(outName)})`); } catch {}
+
+    const sql = `COPY (SELECT * FROM synth) TO ${sqlStr(outName)} (FORMAT PARQUET, COMPRESSION ${comp});`;
+    setSQL(sql);
+
+    const t0 = performance.now();
+    await conn.query(sql);
+    const t1 = performance.now();
+
+    log(`Export done in ${((t1 - t0)/1000).toFixed(2)}s. Preparing download…`);
+
+    // Pull file bytes out of DuckDB's virtual FS and download
+    const bytes = await db.copyFileToBuffer(outName);
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = outName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+    setStatus("downloaded", "ok");
+    log(`Downloaded ${outName} (${bytes.length.toLocaleString()} bytes).`);
+  }
+
+  async function hardReset_impl() {
+    try {
+      setStatus("resetting…");
+      log("Resetting…");
+
+      try { conn && await conn.close(); } catch {}
+      try { db && await db.terminate(); } catch {}
+
+      db = null;
+      conn = null;
+      currentTable = null;
+
+      $("btnGen").disabled = true;
+      $("btnPreview").disabled = true;
+      $("btnExport").disabled = true;
+      $("btnReset").disabled = true;
+      $("btnInit").disabled = false;
+
+      clearTable();
+      setSQL("");
+      setInfo("");
+      setStatus("not initialized");
+      log("Reset complete.");
+    } catch (e) {
+      console.error(e);
+      log("Reset error: " + (e?.message || e));
+      setStatus("error", "bad");
+    }
+  }
+
+  // ---- expose onclick handlers
+  window.initDuckDB = async function initDuckDB() {
+    try {
+      $("btnInit").disabled = true;
+      await initDuckDB_impl();
+      $("btnReset").disabled = false;
+    } catch (e) {
+      console.error(e);
+      log("Init error: " + (e?.message || e));
+      setStatus("error", "bad");
+      $("btnInit").disabled = false;
+    }
+  };
+
+  window.generateTable = async function generateTable() {
+    try {
+      $("btnGen").disabled = true;
+      await generate_impl();
+    } catch (e) {
+      console.error(e);
+      log("Generate error: " + (e?.message || e));
+      setStatus("error", "bad");
+    } finally {
+      $("btnGen").disabled = false;
+    }
+  };
+
+  window.previewRows = async function previewRows() {
+    try {
+      $("btnPreview").disabled = true;
+      await preview_impl();
+    } catch (e) {
+      console.error(e);
+      log("Preview error: " + (e?.message || e));
+      setStatus("error", "bad");
+    } finally {
+      $("btnPreview").disabled = false;
+    }
+  };
+
+  window.exportParquet = async function exportParquet() {
+    try {
+      $("btnExport").disabled = true;
+      await export_impl();
+    } catch (e) {
+      console.error(e);
+      log("Export error: " + (e?.message || e));
+      setStatus("error", "bad");
+    } finally {
+      $("btnExport").disabled = false;
+    }
+  };
+
+  window.hardReset = async function hardReset() {
+    await hardReset_impl();
+  };
+
+  // boot
+  setStatus("not initialized");
+  log("1) Init DuckDB");
+  log("2) Generate table");
+  log("3) Preview / Export");
+</script>
+</body>
+</html>
